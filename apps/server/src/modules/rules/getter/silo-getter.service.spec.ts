@@ -4,6 +4,7 @@ import { createRuleGroupDto } from '../../../../test/utils/data';
 import cacheManager from '../../api/lib/cache';
 import { SiloAdapterService } from '../../api/media-server/silo/silo-adapter.service';
 import { Application, RuleConstants } from '../constants/rules.constants';
+import { MetadataRuleValueService } from './metadata-rule-value.service';
 import { SiloGetterService } from './silo-getter.service';
 
 const propsOf = (application: Application) =>
@@ -38,12 +39,14 @@ const watched = (userId: string, itemId: string, at: string): WatchRecord => ({
 describe('SiloGetterService', () => {
   let getter: SiloGetterService;
   let silo: Mocked<SiloAdapterService>;
+  let metadataRuleValues: Mocked<MetadataRuleValueService>;
 
   beforeEach(async () => {
     const { unit, unitRef } =
       await TestBed.solitary(SiloGetterService).compile();
     getter = unit;
     silo = unitRef.get(SiloAdapterService);
+    metadataRuleValues = unitRef.get(MetadataRuleValueService);
     silo.isSetup.mockReturnValue(true);
     silo.getUsers.mockResolvedValue(users);
   });
@@ -98,6 +101,21 @@ describe('SiloGetterService', () => {
     await expect(getter.get(playlists, createItem())).resolves.toBeNull();
     expect(silo.getMetadata).not.toHaveBeenCalled();
   });
+
+  // Silo takes these from Jellyfin's list. The item's own metadata resolves,
+  // so a property that misses its route reaches the unhandled-property
+  // default (null) and fails the test.
+  it.each(['franchise_name', 'franchise_nextReleaseDate'])(
+    'keeps a failed %s lookup transient',
+    async (name) => {
+      silo.getMetadata.mockResolvedValue(createItem());
+      metadataRuleValues.getFranchiseValue.mockResolvedValue(undefined);
+
+      await expect(
+        getter.get(propId(name), createItem(), 'movie'),
+      ).resolves.toBeUndefined();
+    },
+  );
 
   it('names the profiles that favourited an item or its show', async () => {
     const episode = createItem({
