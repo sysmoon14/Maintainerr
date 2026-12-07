@@ -269,7 +269,7 @@ describe('SiloGetterService', () => {
       createItem({ id: String(id) }),
     );
     silo.getCollections.mockResolvedValue([
-      { id: 'c1', title: 'James Bond', childCount: 2 },
+      { id: 'c1', title: 'Franchise A Collection', childCount: 2 },
       { id: 'c2', title: 'Other', childCount: 0 },
     ]);
     silo.getCollectionMemberIds.mockImplementation(async (id) =>
