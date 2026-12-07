@@ -1,3 +1,4 @@
+import type { AxiosInstance } from 'axios';
 import { MediaItem, MediaItemType } from '@maintainerr/contracts';
 import { Mocked } from '@suites/doubles.jest';
 import { TestBed } from '@suites/unit';
@@ -1407,32 +1408,62 @@ describe('SonarrActionHandler', () => {
 
     mockMediaServerMetadata(collectionMedia.mediaData);
 
-    const series = createSonarrSeries();
-
+    let series = createSonarrSeries({
+      monitored: true,
+      seasons: [{ seasonNumber: 1, monitored: true }],
+    });
     const mockedSonarrApi = mockSonarrApi(servarrService, logger);
+    // Exercise the real helper and final show update for shared files (#4202).
+    jest.spyOn(mockedSonarrApi, 'unmonitorSeasons').mockRestore();
+    jest.spyOn(mockedSonarrApi, 'unmonitorSeasons');
+    jest.spyOn(mockedSonarrApi, 'updateSeries').mockRestore();
+    jest.spyOn(mockedSonarrApi, 'updateSeries');
     jest.spyOn(mockedSonarrApi, 'getSeriesByTvdbId').mockResolvedValue(series);
-    jest.spyOn(mockedSonarrApi, 'unmonitorSeasons').mockResolvedValue(series);
-    jest.spyOn(mockedSonarrApi, 'updateSeries').mockResolvedValue(true);
-
+    jest
+      .spyOn(mockedSonarrApi, 'getEpisodes')
+      .mockResolvedValue([
+        createSonarrEpisode({ seasonNumber: 1, episodeFileId: 700 }),
+        createSonarrEpisode({ seasonNumber: 1, episodeFileId: 700 }),
+      ]);
+    const client = mockedSonarrApi as unknown as { axios: AxiosInstance };
+    jest.spyOn(client.axios, 'get').mockImplementation(async () => ({
+      data: structuredClone(series),
+    }));
+    jest
+      .spyOn(mockedSonarrApi, 'put')
+      .mockImplementation(async (_path, body) => {
+        series = JSON.parse(body);
+        return series;
+      });
+    const files = new Set(['/episodefile/700']);
+    jest
+      .spyOn(mockedSonarrApi, 'delete')
+      .mockImplementation(async (path) =>
+        files.delete(path) ? {} : undefined,
+      );
     mediaIdFinder.findTvdbId.mockResolvedValue(1);
 
-    await sonarrActionHandler.handleAction(collection, collectionMedia);
+    await expect(
+      sonarrActionHandler.handleAction(collection, collectionMedia),
+    ).resolves.toBe(true);
 
     expect(mediaIdFinder.findTvdbId).toHaveBeenCalled();
     expect(mockedSonarrApi.getSeriesByTvdbId).toHaveBeenCalled();
     expect(mediaServer.deleteFromDisk).not.toHaveBeenCalled();
     expect(mockedSonarrApi.deleteShow).not.toHaveBeenCalled();
     expect(mockedSonarrApi.UnmonitorDeleteEpisodes).not.toHaveBeenCalled();
-    expect(mockedSonarrApi.delete).not.toHaveBeenCalled();
+    expect(
+      jest.mocked(mockedSonarrApi.delete).mock.calls.map(([path]) => path),
+    ).toEqual(['/episodefile/700']);
+    expect([...files]).toEqual([]);
     expect(mockedSonarrApi.unmonitorSeasons).toHaveBeenCalledWith(
       series.id,
       'all',
       true,
     );
-    expect(mockedSonarrApi.updateSeries).toHaveBeenCalledWith({
-      ...series,
-      monitored: false,
-    });
+    expect(mockedSonarrApi.updateSeries).toHaveBeenCalledWith(series);
+    expect(series.monitored).toBe(false);
+    expect(series.seasons).toEqual([{ seasonNumber: 1, monitored: false }]);
   });
 
   it('should ummonitor and delete existing episodes, leaving season monitored, when type SEASONS and action UNMONITOR_DELETE_EXISTING', async () => {
@@ -2061,6 +2092,113 @@ describe('SonarrActionHandler', () => {
         true,
         true,
       );
+    });
+  });
+
+  describe('additional Sonarr instances', () => {
+    const arrangeInstances = () => {
+      const primary = mockSonarrApi(servarrService, logger);
+      const second = mockSonarrApi(servarrService, logger);
+      const third = mockSonarrApi(servarrService, logger);
+      const clients = { 1: primary, 2: second, 3: third };
+      servarrService.getSonarrApiClient.mockImplementation(async (id) => {
+        const client = clients[id as keyof typeof clients];
+        if (!client) {
+          throw new Error('Sonarr setting not found');
+        }
+        return client;
+      });
+      return { primary, second, third };
+    };
+
+    const createMirroringCollection = (
+      properties: Parameters<typeof createCollection>[0] = {},
+    ) =>
+      createCollection({
+        arrAction: ServarrAction.DELETE,
+        sonarrSettingsId: 1,
+        type: 'show',
+        listExclusions: true,
+        additionalArrSettingsIds: [1, 2],
+        ...properties,
+      });
+
+    it('deletes the show from every additional instance by its TVDB ID, with the primary delete arguments', async () => {
+      const collection = createMirroringCollection();
+      const collectionMedia = createCollectionMediaWithMetadata(collection, {
+        tvdbId: 70,
+      });
+      const { primary, second } = arrangeInstances();
+      jest
+        .spyOn(primary, 'getSeriesByTvdbId')
+        .mockResolvedValue(createSonarrSeries({ id: 5, tvdbId: 70 }));
+      jest
+        .spyOn(second, 'getSeriesByTvdbId')
+        .mockResolvedValue(createSonarrSeries({ id: 50, tvdbId: 70 }));
+
+      const result = await sonarrActionHandler.handleAction(
+        collection,
+        collectionMedia,
+      );
+
+      expect(result).toBe(true);
+      expect(primary.deleteShow).toHaveBeenCalledTimes(1);
+      expect(primary.deleteShow).toHaveBeenCalledWith(5, true, true);
+      expect(second.getSeriesByTvdbId).toHaveBeenCalledWith(70);
+      expect(second.deleteShow).toHaveBeenCalledWith(50, true, true);
+    });
+
+    // A movie-typed collection in a TV library still reaches this handler, and
+    // its ids were saved for Radarr: Radarr server 2 is not Sonarr server 2.
+    it('does not repeat the delete with ids saved for Radarr', async () => {
+      const collection = createMirroringCollection({
+        type: 'movie',
+        radarrSettingsId: 1,
+        additionalArrSettingsIds: [2],
+      });
+      const collectionMedia = createCollectionMediaWithMetadata(collection, {
+        tvdbId: 70,
+      });
+      const { primary, second } = arrangeInstances();
+      jest
+        .spyOn(primary, 'getSeriesByTvdbId')
+        .mockResolvedValue(createSonarrSeries({ id: 5, tvdbId: 70 }));
+      jest
+        .spyOn(second, 'getSeriesByTvdbId')
+        .mockResolvedValue(createSonarrSeries({ id: 50, tvdbId: 70 }));
+
+      await sonarrActionHandler.handleAction(collection, collectionMedia);
+
+      expect(primary.deleteShow).toHaveBeenCalledWith(5, true, true);
+      expect(second.deleteShow).not.toHaveBeenCalled();
+    });
+
+    it('keeps the primary delete when an additional instance is unreachable or fails', async () => {
+      const collection = createMirroringCollection({
+        additionalArrSettingsIds: [4, 2, 3],
+      });
+      const collectionMedia = createCollectionMediaWithMetadata(collection, {
+        tvdbId: 70,
+      });
+      const { primary, second, third } = arrangeInstances();
+      jest
+        .spyOn(primary, 'getSeriesByTvdbId')
+        .mockResolvedValue(createSonarrSeries({ id: 5, tvdbId: 70 }));
+      // 4 no longer exists, 2 cannot be reached, 3 still gets its delete.
+      jest.spyOn(second, 'getSeriesByTvdbId').mockResolvedValue(undefined);
+      jest
+        .spyOn(third, 'getSeriesByTvdbId')
+        .mockResolvedValue(createSonarrSeries({ id: 51, tvdbId: 70 }));
+
+      const result = await sonarrActionHandler.handleAction(
+        collection,
+        collectionMedia,
+      );
+
+      expect(result).toBe(true);
+      expect(primary.deleteShow).toHaveBeenCalledWith(5, true, true);
+      expect(second.deleteShow).not.toHaveBeenCalled();
+      expect(third.deleteShow).toHaveBeenCalledWith(51, true, true);
     });
   });
 });

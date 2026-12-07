@@ -1,6 +1,17 @@
 #!/bin/sh
 
+# The subfolder as /name, or nothing: slashes trimmed at both ends, as
+# healthcheck.sh and the server's own prefix trim them.
 BASE_PATH_REPLACE="${BASE_PATH:-}"
+while [ "${BASE_PATH_REPLACE#/}" != "$BASE_PATH_REPLACE" ]; do
+	BASE_PATH_REPLACE="${BASE_PATH_REPLACE#/}"
+done
+while [ "${BASE_PATH_REPLACE%/}" != "$BASE_PATH_REPLACE" ]; do
+	BASE_PATH_REPLACE="${BASE_PATH_REPLACE%/}"
+done
+if [ -n "$BASE_PATH_REPLACE" ]; then
+	BASE_PATH_REPLACE="/$BASE_PATH_REPLACE"
+fi
 BUNDLED_UI_DIR="/opt/app/apps/server/dist/ui"
 SERVED_UI_DIR="${DATA_DIR:-/opt/data}/ui"
 
@@ -43,5 +54,15 @@ cd /opt/app/apps/server || exit 1
 # keep the reported version accurate (otherwise it falls back to 0.0.1).
 npm_package_version="$(node -p "require('./package.json').version" 2>/dev/null)"
 export npm_package_version
+
+# The channel and commit this image was built with. A container created from an
+# older image can carry that image's values in its own environment instead.
+if [ -r /opt/app/build-info ]; then
+	{
+		read -r VERSION_TAG
+		read -r GIT_SHA
+	} </opt/app/build-info
+	export VERSION_TAG GIT_SHA
+fi
 
 exec node dist/main
