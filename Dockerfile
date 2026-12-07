@@ -1,6 +1,6 @@
 # Plain -alpine, not -alpine3.x: Dependabot only offers tags with the same
 # suffix, and a versioned one stops once the Node images drop that Alpine.
-FROM node:26.13.0-alpine@sha256:8996bb5821d62a8fd9bb27c1cb07462f3fdce6e47d640c6a881ead0b064ce216 AS base
+FROM node:26.14.0-alpine@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS base
 LABEL Description="Contains the Maintainerr Docker image"
 
 FROM base AS builder
@@ -116,9 +116,13 @@ ENV GIT_SHA=$GIT_SHA
 
 ENV DATA_DIR=/opt/data
 
-# container version type. develop, stable, edge,.. a release=stable
+# Release channel: latest, main, development, or a dev image's branch
 ARG VERSION_TAG=develop
 ENV VERSION_TAG=$VERSION_TAG
+
+# Some platforms copy an image's ENV into the container's own settings, where
+# it overrides every later image's ENV, so start.sh exports this copy instead.
+RUN printf '%s\n%s\n' "$VERSION_TAG" "$GIT_SHA" > /opt/app/build-info
 
 ARG BASE_PATH
 ENV BASE_PATH=${BASE_PATH}

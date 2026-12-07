@@ -5,6 +5,7 @@ type AvailableCacheIds =
   | 'tvdb'
   | 'plexguid'
   | 'plexwatchhistory'
+  | 'plexplaylists'
   | 'plextv'
   | 'seerr'
   | 'seerrrequests'
@@ -16,10 +17,12 @@ type AvailableCacheIds =
   | 'github'
   | 'jellyfin'
   | 'jellyfinwatchhistory'
+  | 'jellyfinplaylists'
   | 'emby'
   | 'silo'
   | 'silowatchhistory'
   | 'silorun'
+  | 'embyplaylists'
   | 'sportarrmetadata';
 
 type CacheType = AvailableCacheIds | 'radarr' | 'sonarr' | 'sportarr';
@@ -162,6 +165,17 @@ class CacheManager {
         maxKeys: 0,
       },
     ),
+    // PlexApiService.getPlaylistSnapshot, configured like jellyfinplaylists.
+    plexplaylists: new Cache(
+      'plexplaylists',
+      'Plex playlists',
+      'plexplaylists',
+      {
+        stdTtl: 3600, // 1 hour, so a long run can't expire it mid-sweep
+        useClones: false,
+        maxKeys: 0, // one snapshot, never evicted mid-run
+      },
+    ),
     plextv: new Cache('plextv', 'Plex.tv', 'plextv'),
     seerr: new Cache('seerr', 'Seerr API', 'seerr'),
     // Holds the run-scoped request index built by SeerrApiService.getRequestsForMedia
@@ -229,6 +243,18 @@ class CacheManager {
         maxKeys: 0,
       },
     ),
+    // JellyfinAdapterService.getPlaylistSnapshot, rebuilt each rule-group run
+    // (not persistent). useClones is off because it holds the read's Promise.
+    jellyfinplaylists: new Cache(
+      'jellyfinplaylists',
+      'Jellyfin playlists',
+      'jellyfinplaylists',
+      {
+        stdTtl: 3600, // 1 hour, so a long run can't expire it mid-sweep
+        useClones: false,
+        maxKeys: 0, // one key per library, never evicted mid-run
+      },
+    ),
     emby: new Cache('emby', 'Emby API', 'emby'),
     silo: new Cache('silo', 'Silo API', 'silo'),
     // One prefetched snapshot of the server-wide playback history, kept out of
@@ -256,6 +282,17 @@ class CacheManager {
       useClones: false,
       maxKeys: 0,
     }),
+    // EmbyAdapterService.getPlaylistSnapshot, configured like jellyfinplaylists.
+    embyplaylists: new Cache(
+      'embyplaylists',
+      'Emby playlists',
+      'embyplaylists',
+      {
+        stdTtl: 3600, // 1 hour, so a long run can't expire it mid-sweep
+        useClones: false,
+        maxKeys: 0, // one key per library, never evicted mid-run
+      },
+    ),
     // Artwork and descriptions for Sportarr leagues. Long-lived like the tmdb
     // and tvdb caches: a league's poster changes rarely and every card asks
     // for it. The Sportarr card on the metadata settings page clears it.

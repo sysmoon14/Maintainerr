@@ -88,6 +88,7 @@ export const createCollection = (
     listExclusions: false,
     keepInMaintainerrOnly: false,
     cleanupLeftoverFolders: false,
+    additionalArrSettingsIds: null,
     ruleGroup: undefined,
     visibleOnHome: false,
     visibleOnRecommended: false,
@@ -754,6 +755,7 @@ export const createMetadataProviderMock = ({
       .mockResolvedValue(backdropUrl ?? `https://${idKey}/backdrop.jpg`),
     getHierarchyOverview: jest.fn().mockResolvedValue(hierarchyOverview),
     getPersonDetails: jest.fn(),
+    getFranchise: jest.fn(),
     parseId: jest.fn(parseId ?? ((value: string) => Number(value))),
     isAuthorityFor: jest.fn(isAuthorityFor ?? (() => false)),
     findByExternalId: jest
