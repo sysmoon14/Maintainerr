@@ -56,6 +56,22 @@ const declaredQuery = (path: string): string[] => {
     return paged;
   }
   if (path.startsWith('/catalog/')) return ['image_size', 'library_id'];
+  if (/^\/admin\/users\/[^/]+\/profiles\/[^/]+\/catalog$/.test(path)) {
+    return [
+      'source',
+      'collection_id',
+      'library_id',
+      'type',
+      'q',
+      'sort',
+      'groups',
+      'match',
+      'skip_total',
+      'limit',
+      'cursor',
+      'seek',
+    ];
+  }
   return [];
 };
 
@@ -754,6 +770,129 @@ describe('SiloAdapterService', () => {
         await expect(service.getTotalPlayCount(movie.content_id)).resolves.toBe(
           2,
         );
+      });
+    });
+
+    describe("another account's profiles", () => {
+      const BOB_CATALOG = '/admin/users/2/profiles/bob/catalog';
+      const CARA_CATALOG = '/admin/users/2/profiles/cara/catalog';
+
+      /** Ann's account holds the key; Bob and Cara share another account. */
+      const withOtherAccount = () =>
+        silo
+          .on('GET', `/catalog/items/${movie.content_id}`, movie)
+          .on(
+            'GET',
+            '/admin/users',
+            page([
+              { id: '1', username: 'ann', enabled: true, role: 'admin' },
+              { id: '2', username: 'bob', enabled: true, role: 'user' },
+            ]),
+          )
+          .on(
+            'GET',
+            '/admin/users/1/profiles',
+            page([
+              { id: 'kids', name: 'Kids' },
+              { id: 'ann-primary', name: 'Ann' },
+            ]),
+          )
+          .on(
+            'GET',
+            '/admin/users/2/profiles',
+            page([
+              { id: 'bob', name: 'Bob' },
+              { id: 'cara', name: 'Cara' },
+            ]),
+          )
+          .on('GET', '/progress', completedProgress({}));
+
+      /** The catalog as a profile that has watched `watched`. */
+      const watchedAs =
+        (watched: Record<string, string[]>): Handler =>
+        (params) =>
+          page(
+            params?.groups
+              ? (watched[params.type as string] ?? []).map((contentId) => ({
+                  ...movie,
+                  content_id: contentId,
+                }))
+              : [],
+          );
+
+      it('reads their watched state through the admin catalog', async () => {
+        withOtherAccount()
+          .on(
+            'GET',
+            '/admin/playback-history',
+            // Bob finished the movie, then marked it unwatched.
+            page([play({ user_id: '2', profile_id: 'bob' })]),
+          )
+          .on('GET', BOB_CATALOG, watchedAs({}))
+          // Cara marked it watched without playing it here.
+          .on('GET', CARA_CATALOG, watchedAs({ movie: [movie.content_id] }));
+
+        await service.prefetchWatchHistory({ libraryId: '1' });
+        const history = await service.getWatchHistory(movie.content_id);
+
+        expect(history).toEqual([
+          { userId: 'cara', itemId: movie.content_id, watchedAt: undefined },
+        ]);
+        expect(
+          silo.callsTo('GET', CARA_CATALOG).map((call) => call.params),
+        ).toEqual([
+          expect.objectContaining({
+            type: 'movie',
+            groups: JSON.stringify([
+              {
+                match: 'all',
+                rules: [{ field: 'watched', op: 'is', value: true }],
+              },
+            ]),
+          }),
+          expect.objectContaining({ type: 'episode' }),
+        ]);
+      });
+
+      it('keeps counting their finished plays on a Silo without the route', async () => {
+        withOtherAccount().on(
+          'GET',
+          '/admin/playback-history',
+          page([play({ user_id: '2', profile_id: 'bob' })]),
+        );
+
+        await expect(service.getWatchState(movie.content_id)).resolves.toEqual({
+          viewCount: 1,
+          isWatched: true,
+        });
+      });
+
+      it('fails rather than answering "never watched" when the read fails', async () => {
+        withOtherAccount()
+          .on('GET', '/admin/playback-history', page([]))
+          .on('GET', BOB_CATALOG, () => {
+            throw responseError(502);
+          });
+
+        await expect(service.getWatchState(movie.content_id)).rejects.toThrow();
+      });
+
+      it('reads their favourites and watchlists', async () => {
+        withOtherAccount()
+          .on('GET', BOB_CATALOG, (params) =>
+            page(params?.source === 'favorites' ? [movie] : [series]),
+          )
+          .on('GET', CARA_CATALOG, page([]));
+
+        await expect(
+          service.getItemFavoritedBy([movie.content_id]),
+        ).resolves.toEqual(['bob']);
+        await expect(
+          service.getItemWatchlistedBy([series.content_id]),
+        ).resolves.toEqual(['bob']);
+        expect(
+          silo.callsTo('GET', BOB_CATALOG).map((call) => call.params?.source),
+        ).toEqual(['favorites', 'watchlist']);
       });
     });
 
