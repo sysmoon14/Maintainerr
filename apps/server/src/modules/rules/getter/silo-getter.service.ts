@@ -44,8 +44,8 @@ import {
  *   everyone who finished any episode; `sw_allEpisodesSeenBy` is the
  *   finished-every-episode reading.
  * - Watched means a finished play or a completed mark (by hand or from a
- *   history import). Marks, favourites and watchlists are only readable for
- *   profiles of the API key's account; see the adapter's model notes.
+ *   history import). Marks, favourites and watchlists are read for every
+ *   profile Silo lets an administrator read; see the adapter's model notes.
  */
 interface StoredCollection {
   id: string;

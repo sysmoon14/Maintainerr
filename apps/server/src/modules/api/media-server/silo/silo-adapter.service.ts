@@ -98,7 +98,20 @@ interface SiloProfileLists {
 interface SiloWatchedMarks {
   readAt: number;
   byItem: Map<string, WatchRecord[]>;
+  /** The profiles whose marks were read; the rest count finished plays only. */
+  readProfiles: ReadonlySet<string>;
 }
+
+/** A household profile and the login account it belongs to. */
+interface SiloProfileRef {
+  accountId: string;
+  profileId: string;
+}
+
+/** Catalog rule group matching what the reading profile has watched. */
+const WATCHED_RULE_GROUPS = JSON.stringify([
+  { match: 'all', rules: [{ field: 'watched', op: 'is', value: true }] },
+]);
 
 // The deletion-facing watch read accepts marks this old, so handling a whole
 // collection does not re-read every profile's progress per item.
@@ -131,10 +144,15 @@ interface SiloWatchSnapshot {
  *   progress (`GET /progress`), which also holds items marked watched by
  *   hand or brought in by a history import. A profile with a mark and no
  *   finished play counts as one view, dated when the mark was made.
- * - Progress, favourites and watchlists are per-profile reads, and Silo only
- *   lets a key act as profiles of its own account. Profiles of other
- *   accounts count real plays only, and their favourites and watchlists are
- *   not visible.
+ * - Progress, favourites and watchlists are per-profile reads. Profiles of
+ *   the key's account are read as themselves (`/progress`, `/favorites`,
+ *   `/watchlist`). Profiles of other accounts are read through the
+ *   administrator catalog-as-profile route
+ *   (`/admin/users/{id}/profiles/{profile_id}/catalog`, silo-server #5875),
+ *   which answers with that profile's own watched state, favourites and
+ *   watchlist and changes nothing for it. On a server without that route,
+ *   or for a profile it cannot find, that profile counts real plays only and
+ *   its favourites and watchlist are not visible.
  * - A show or season has no plays of its own. Its history is its episodes'
  *   history, the same reading Plex gives a show.
  * - Collections are Silo's administrator library collections. Manual
@@ -162,7 +180,7 @@ export class SiloAdapterService implements IMediaServerService {
     Promise<MediaItem | undefined>
   >();
   private watchSnapshotPrefetch: Promise<void> | undefined;
-  // Profiles of the key's account: the only ones Silo lets Maintainerr act as.
+  // Profiles of the key's account, which Silo lets Maintainerr act as.
   private ownProfileIds: string[] = [];
   private watchedMarks: SiloWatchedMarks | undefined;
   private watchedMarksRead: Promise<SiloWatchedMarks> | undefined;
@@ -402,6 +420,19 @@ export class SiloAdapterService implements IMediaServerService {
           nameCounts.set(profile.name, (nameCounts.get(profile.name) ?? 0) + 1);
         }
       }
+
+      const profileAccounts: SiloProfileRef[] = profilesByAccount.flatMap(
+        ({ account, profiles }) =>
+          profiles.map((profile) => ({
+            accountId: account.id,
+            profileId: profile.id,
+          })),
+      );
+      this.cache.data.set(
+        SILO_CACHE_KEYS.PROFILE_ACCOUNTS,
+        profileAccounts,
+        SILO_CACHE_TTL.USERS,
+      );
 
       const users: MediaUser[] = profilesByAccount.flatMap(
         ({ account, profiles }) =>
@@ -840,7 +871,6 @@ export class SiloAdapterService implements IMediaServerService {
       // Read fresh at the start of every run. A failure fails the snapshot,
       // so items fall back to per-item reads rather than lose their marks.
       const marks = await this.getWatchedMarks(0, abortSignal);
-      const ownProfiles = new Set(this.ownProfileIds);
       const itemIds = new Set([
         ...snapshot.completed.keys(),
         ...marks.byItem.keys(),
@@ -849,7 +879,7 @@ export class SiloAdapterService implements IMediaServerService {
         const merged = SiloAdapterService.withMarks(
           snapshot.completed.get(itemId) ?? [],
           marks.byItem.get(itemId) ?? [],
-          ownProfiles,
+          marks.readProfiles,
         );
         if (merged.length > 0) {
           snapshot.completed.set(itemId, merged);
@@ -1034,7 +1064,7 @@ export class SiloAdapterService implements IMediaServerService {
     const records = SiloAdapterService.withMarks(
       entries.map(SiloMapper.toWatchRecord),
       marks.byItem.get(itemId) ?? [],
-      new Set(this.ownProfileIds),
+      marks.readProfiles,
     );
     this.cache.data.set(cacheKey, records, SILO_CACHE_TTL.WATCH_HISTORY);
     return [...records];
@@ -1043,25 +1073,25 @@ export class SiloAdapterService implements IMediaServerService {
   /**
    * Merges finished plays with the profiles' completed marks.
    *
-   * For profiles in `ownProfiles` (the ones whose progress Maintainerr can
-   * read), the mark is the source of truth: Silo keeps finished plays in
-   * history when an item is marked unwatched (silo-server #3013) and only
+   * For profiles in `readProfiles` (the ones whose watched state Maintainerr
+   * could read), the mark is the source of truth: Silo keeps finished plays
+   * in history when an item is marked unwatched (silo-server #3013) and only
    * records a cutoff, which the history API does not expose. So a finished
    * play counts only while that profile still has the item marked watched.
    * Every finished play leaves a mark, so nothing watched is lost.
    *
-   * Other accounts' profiles cannot be read, so their finished plays count
-   * as before. A profile's mark is added when it has no finished play of the
-   * item, so a finished play and the mark it leaves behind count once.
+   * Profiles that could not be read count their finished plays as before. A
+   * profile's mark is added when it has no finished play of the item, so a
+   * finished play and the mark it leaves behind count once.
    */
   private static withMarks(
     plays: WatchRecord[],
     marks: WatchRecord[],
-    ownProfiles: ReadonlySet<string> = new Set(),
+    readProfiles: ReadonlySet<string> = new Set(),
   ): WatchRecord[] {
     const marked = new Set(marks.map((mark) => mark.userId));
     const counted = plays.filter(
-      (play) => !ownProfiles.has(play.userId) || marked.has(play.userId),
+      (play) => !readProfiles.has(play.userId) || marked.has(play.userId),
     );
     const players = new Set(counted.map((record) => record.userId));
     return [...counted, ...marks.filter((mark) => !players.has(mark.userId))];
@@ -1101,6 +1131,13 @@ export class SiloAdapterService implements IMediaServerService {
   ): Promise<SiloWatchedMarks> {
     const readAt = Date.now();
     const byItem = new Map<string, WatchRecord[]>();
+    const readProfiles = new Set<string>();
+    const addMark = (profileId: string, itemId: string, watchedAt?: Date) => {
+      const records = byItem.get(itemId) ?? [];
+      records.push({ userId: profileId, itemId, watchedAt });
+      byItem.set(itemId, records);
+    };
+
     for (const profileId of this.ownProfileIds) {
       const entries = await this.readAllPages<SiloProgressEntry>(
         '/progress',
@@ -1111,36 +1148,107 @@ export class SiloAdapterService implements IMediaServerService {
       for (const entry of entries) {
         if (!entry.completed || !entry.media_item_id) continue;
         const watchedAt = new Date(entry.updated_at);
-        const records = byItem.get(entry.media_item_id) ?? [];
-        records.push({
-          userId: profileId,
-          itemId: entry.media_item_id,
-          watchedAt: Number.isNaN(watchedAt.getTime()) ? undefined : watchedAt,
-        });
-        byItem.set(entry.media_item_id, records);
+        addMark(
+          profileId,
+          entry.media_item_id,
+          Number.isNaN(watchedAt.getTime()) ? undefined : watchedAt,
+        );
       }
+      readProfiles.add(profileId);
     }
-    await this.reportUnreadableProfiles();
-    return { readAt, byItem };
+
+    // Other accounts' profiles: the movies and episodes the profile has
+    // watched, as the catalog reads them for it. The catalog card carries no
+    // watched date, so a mark with no finished play behind it is undated.
+    for (const ref of await this.getOtherAccountProfiles()) {
+      const itemIds = await this.readAsOtherProfile(ref, async (path) => {
+        const ids: string[] = [];
+        for (const type of ['movie', 'episode']) {
+          const items = await this.readAllPages<SiloCatalogItem>(
+            path,
+            { type, groups: WATCHED_RULE_GROUPS, skip_total: 'true' },
+            abortSignal,
+          );
+          ids.push(...items.map((item) => item.content_id));
+        }
+        return ids;
+      });
+      if (!itemIds) continue;
+      for (const itemId of new Set(itemIds)) addMark(ref.profileId, itemId);
+      readProfiles.add(ref.profileId);
+    }
+
+    await this.reportUnreadableProfiles(readProfiles);
+    return { readAt, byItem, readProfiles };
+  }
+
+  /**
+   * Profiles of every account other than the key's, with the account each
+   * belongs to. Read with the user list. When that read fails there are none
+   * to add, and those profiles count finished plays only, as they always did.
+   */
+  private async getOtherAccountProfiles(): Promise<SiloProfileRef[]> {
+    let refs = this.cache.data.get<SiloProfileRef[]>(
+      SILO_CACHE_KEYS.PROFILE_ACCOUNTS,
+    );
+    if (!refs) {
+      // The user list is cached separately; read it again so both are set.
+      this.cache.data.del(SILO_CACHE_KEYS.USERS);
+      await this.getUsers();
+      refs =
+        this.cache.data.get<SiloProfileRef[]>(
+          SILO_CACHE_KEYS.PROFILE_ACCOUNTS,
+        ) ?? [];
+    }
+    const own = new Set(this.ownProfileIds);
+    return refs.filter((ref) => !own.has(ref.profileId));
+  }
+
+  /**
+   * Runs `read` against the catalog-as-profile route of another account's
+   * profile. Answers undefined when Silo answers 404: a server older than
+   * silo-server #5875 has no such route, and a profile removed since the
+   * user list was read is not found. Any other failure throws, so a read
+   * never passes off a failed profile as one that watched nothing.
+   */
+  private async readAsOtherProfile<T>(
+    ref: SiloProfileRef,
+    read: (path: string) => Promise<T>,
+  ): Promise<T | undefined> {
+    const path = `/admin/users/${encodeURIComponent(ref.accountId)}/profiles/${encodeURIComponent(ref.profileId)}/catalog`;
+    try {
+      return await read(path);
+    } catch (error) {
+      if (isAxiosError(error) && error.response?.status === 404) {
+        this.logger.debug(
+          `Silo could not read profile ${ref.profileId} as an administrator: ${this.describeFailure(error)}`,
+        );
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   /** Says once which profiles' marks, favourites and watchlists are unseen. */
-  private async reportUnreadableProfiles(): Promise<void> {
+  private async reportUnreadableProfiles(
+    readProfiles: ReadonlySet<string>,
+  ): Promise<void> {
     if (this.unreadableProfilesReported) return;
-    const own = new Set(this.ownProfileIds);
-    const others = (await this.getUsers()).filter((user) => !own.has(user.id));
+    const unread = (await this.getUsers()).filter(
+      (user) => !readProfiles.has(user.id),
+    );
     this.unreadableProfilesReported = true;
-    if (others.length === 0) return;
+    if (unread.length === 0) return;
     this.logger.warn(
-      `Silo only lets Maintainerr read items marked watched, imported history, favourites and watchlists for profiles of the API key's account. Profiles of other accounts count finished plays only: ${others
+      `Silo did not let Maintainerr read items marked watched, imported history, favourites and watchlists for some profiles (reading other accounts' profiles needs Silo with silo-server #5875). These profiles count finished plays only: ${unread
         .map((user) => user.name)
         .join(', ')}`,
     );
   }
 
   /**
-   * Profiles holding any of `itemIds` as a favourite. Only profiles of the
-   * key's account can be read; see the model notes.
+   * Profiles holding any of `itemIds` as a favourite. Every profile Silo
+   * lets Maintainerr read; see the model notes.
    */
   async getItemFavoritedBy(itemIds: string[]): Promise<string[]> {
     return SiloAdapterService.holders(
@@ -1200,6 +1308,19 @@ export class SiloAdapterService implements IMediaServerService {
       favorites: new Map(),
       watchlist: new Map(),
     };
+    const readProfiles = new Set<string>();
+    const hold = (
+      membership: SiloProfileMembership,
+      profileId: string,
+      items: SiloCatalogItem[],
+    ) => {
+      for (const item of items) {
+        const holders = membership.get(item.content_id) ?? [];
+        if (!holders.includes(profileId)) holders.push(profileId);
+        membership.set(item.content_id, holders);
+      }
+    };
+
     for (const profileId of this.ownProfileIds) {
       for (const [path, membership] of [
         ['/favorites', lists.favorites],
@@ -1211,14 +1332,29 @@ export class SiloAdapterService implements IMediaServerService {
           undefined,
           profileId,
         );
-        for (const item of items) {
-          const holders = membership.get(item.content_id) ?? [];
-          if (!holders.includes(profileId)) holders.push(profileId);
-          membership.set(item.content_id, holders);
-        }
+        hold(membership, profileId, items);
       }
+      readProfiles.add(profileId);
     }
-    await this.reportUnreadableProfiles();
+
+    for (const ref of await this.getOtherAccountProfiles()) {
+      const read = await this.readAsOtherProfile(ref, async (path) => ({
+        favorites: await this.readAllPages<SiloCatalogItem>(path, {
+          source: 'favorites',
+          skip_total: 'true',
+        }),
+        watchlist: await this.readAllPages<SiloCatalogItem>(path, {
+          source: 'watchlist',
+          skip_total: 'true',
+        }),
+      }));
+      if (!read) continue;
+      hold(lists.favorites, ref.profileId, read.favorites);
+      hold(lists.watchlist, ref.profileId, read.watchlist);
+      readProfiles.add(ref.profileId);
+    }
+
+    await this.reportUnreadableProfiles(readProfiles);
     return lists;
   }
 
